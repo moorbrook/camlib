@@ -556,6 +556,8 @@ class PocketFloorTappingTest(unittest.TestCase):
         feed_z_mm=13,
         retract_z_mm=None,
         skip_pocket=False,
+        hand="right",
+        depth_z_mm=4,
     ):
         from camlib.planar import Boundary, Component, PlanarRegion
 
@@ -619,8 +621,9 @@ class PocketFloorTappingTest(unittest.TestCase):
                     tap,
                     HOLES,
                     1,
-                    4,
+                    depth_z_mm,
                     32,
+                    hand=hand,
                     spindle_rpm=600,
                     tool_number=3,
                     length_register=3,
@@ -677,9 +680,18 @@ class PocketFloorTappingTest(unittest.TestCase):
             flood=True,
             rapid_mm_min=6000,
         )
-        haas_nc = posted_text(j, m, haas.HaasNGCPost, haas.HaasNGCDecoder)
-        g84 = [line for line in haas_nc if line.startswith("G84")]
-        self.assertEqual(g84, ["G84 X8. Y8. Z4. R13. F600.", "G84 X20. Y8. Z4. R13. F600."])
+        for hand, code in (("right", "G84"), ("left", "G74")):
+            with self.subTest(hand=hand):
+                tapping_job = j if hand == "right" else self._pocket_job(hand=hand)
+                nc = posted_text(tapping_job, m, haas.HaasNGCPost, haas.HaasNGCDecoder)
+                cycles = [line for line in nc if line.startswith(("G74", "G84"))]
+                self.assertEqual(cycles, [f"{code} X8. Y8. Z4. R13. F600.", f"{code} X20. Y8. Z4. R13. F600."])
+
+    def test_pocket_floor_r_plane_must_be_above_tap_depth(self):
+        job = self._pocket_job(depth_z_mm=15)
+        with Simulation(**job.compile().setup("top").simulation_options()) as sim:
+            with self.assertRaisesRegex(SimulationError, "feed_z_mm 13 must be above depth_z_mm 15"):
+                list(sim.run_operations())
 
     def test_pocket_floor_tapping_refuses_obstructed_holder_uncleared_threads_and_wall(self):
         from camlib.simulation import ReachRefused

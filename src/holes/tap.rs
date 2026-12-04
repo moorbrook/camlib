@@ -203,7 +203,28 @@ impl TappingPlan {
                 ),
             ],
         )?;
-        let (core, heights, move_depth) = match stock {
+        let core = Core {
+            id: op.id.clone(),
+            tool: op.tool.clone(),
+            centers: std::mem::take(&mut op.centers_mm),
+            clearance: op.clearance_z_mm,
+            feed,
+            retract_feed: feed,
+            tol: op.tolerance_mm,
+            spindle: op.spindle_rpm,
+            work_offset: op.work_offset,
+            tool_number: op.tool_number,
+            length_register: op.length_register,
+            coolant: op.coolant,
+            spec: spec.clone(),
+            initial,
+            position: initial,
+            next_id: first_id,
+            expected_generation: stock.map(Stock::generation),
+            drained: false,
+        };
+        core.validate(assembly, r, cancel)?;
+        let (heights, move_depth) = match stock {
             None => {
                 crate::heights::require(
                     "tapping",
@@ -216,27 +237,6 @@ impl TappingPlan {
                         ),
                     )],
                 )?;
-                let core = Core {
-                    id: op.id.clone(),
-                    tool: op.tool.clone(),
-                    centers: std::mem::take(&mut op.centers_mm),
-                    clearance: op.clearance_z_mm,
-                    feed,
-                    retract_feed: feed,
-                    tol: op.tolerance_mm,
-                    spindle: op.spindle_rpm,
-                    work_offset: op.work_offset,
-                    tool_number: op.tool_number,
-                    length_register: op.length_register,
-                    coolant: op.coolant,
-                    spec: spec.clone(),
-                    initial,
-                    position: initial,
-                    next_id: first_id,
-                    expected_generation: None,
-                    drained: false,
-                };
-                core.validate(assembly, r, cancel)?;
                 let heights = crate::heights::Heights::resolve(
                     op.clearance_z_mm,
                     op.retract_z_mm,
@@ -244,38 +244,15 @@ impl TappingPlan {
                     spec.max_mm[2],
                     guard,
                 )?;
-                (core, heights, None)
+                (heights, None)
             }
             Some(stock) => {
-                let core = Core {
-                    id: op.id.clone(),
-                    tool: op.tool.clone(),
-                    centers: std::mem::take(&mut op.centers_mm),
-                    clearance: op.clearance_z_mm,
-                    feed,
-                    retract_feed: feed,
-                    tol: op.tolerance_mm,
-                    spindle: op.spindle_rpm,
-                    work_offset: op.work_offset,
-                    tool_number: op.tool_number,
-                    length_register: op.length_register,
-                    coolant: op.coolant,
-                    spec: spec.clone(),
-                    initial,
-                    position: initial,
-                    next_id: first_id,
-                    expected_generation: Some(stock.generation()),
-                    drained: false,
-                };
-                core.validate(assembly, r, cancel)?;
                 let mut cutter_top = spec.min_mm[2];
                 for (idx, &c) in core.centers.iter().enumerate() {
                     if cancel.is_cancelled() {
                         return Err("hole planning cancelled".into());
                     }
-                    let hole_top = stock
-                        .highest_within_box(c, c, r + 2. * guard)
-                        .ok_or("non-finite tap reach")?;
+                    let hole_top = stock.highest_within_box(c, c, r + 2. * guard, cancel)?;
                     cutter_top = cutter_top.max(hole_top);
                     if hole_top - op.depth_z_mm > def.cutting_length_mm - guard {
                         return Err(crate::reach::ReachRefusal::cutting_length(
@@ -302,6 +279,12 @@ impl TappingPlan {
                     cutter_top,
                     guard,
                 )?;
+                if heights.feed <= op.depth_z_mm + guard {
+                    return Err(format!(
+                        "feed_z_mm {} must be above depth_z_mm {} for a downward tapping stroke; raise feed_z_mm or lower depth_z_mm",
+                        heights.feed, op.depth_z_mm
+                    ));
+                }
                 let parts = crate::verification::parts(&tool)?;
                 for &c in &core.centers {
                     if cancel.is_cancelled() {
@@ -312,9 +295,7 @@ impl TappingPlan {
                             continue;
                         }
                         let rad = p.radius.max_over(p.min, p.max);
-                        let upper = stock
-                            .highest_within_box(c, c, rad + 2. * guard)
-                            .ok_or("non-finite tap reach")?;
+                        let upper = stock.highest_within_box(c, c, rad + 2. * guard, cancel)?;
                         if upper > spec.min_mm[2] && heights.feed <= (upper - p.min) + guard {
                             return Err(format!(
                                 "invalid tapping parameters: feed_z_mm {} must be above {} so {} (from {} mm above the tip, radius {rad} mm) clears remaining stock at Z {upper} during rapid descent to the R plane; raise feed_z_mm or clear wider around the hole",
@@ -335,9 +316,8 @@ impl TappingPlan {
                         let hi = [pair[0][0].max(pair[1][0]), pair[0][1].max(pair[1][1])];
                         for p in &parts {
                             let rad = p.radius.max_over(p.min, p.max);
-                            let upper = stock
-                                .highest_within_box(lo, hi, rad + 2. * guard)
-                                .ok_or("non-finite tap reach")?;
+                            let upper =
+                                stock.highest_within_box(lo, hi, rad + 2. * guard, cancel)?;
                             if upper > spec.min_mm[2] && heights.retract <= (upper - p.min) + guard
                             {
                                 return Err(format!(
@@ -370,7 +350,7 @@ impl TappingPlan {
                     };
                     move_depth.check(&down, stock, cancel)?;
                 }
-                (core, heights, Some(move_depth))
+                (heights, Some(move_depth))
             }
         };
         // The hole is proven open to within one stock cell of its wall.
@@ -490,14 +470,18 @@ impl TappingPlan {
                 }
                 Phase::Done => unreachable!(),
             };
+            let motion = self
+                .core
+                .emit_checked(curve, kind, self.core.feed, stock, |motion| {
+                    if kind == MoveKind::Tap
+                        && let Some(md) = &self.move_depth
+                    {
+                        md.check(motion, stock, cancel)?;
+                    }
+                    Ok(())
+                })?;
             self.phase = next;
-            let feed = self.core.feed;
-            if let Some(motion) = self.core.emit(curve, kind, feed, stock)? {
-                if kind == MoveKind::Tap
-                    && let Some(md) = &self.move_depth
-                {
-                    md.check(&motion, stock, cancel)?;
-                }
+            if let Some(motion) = motion {
                 return Ok(Some(motion));
             }
         }

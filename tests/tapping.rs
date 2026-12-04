@@ -522,3 +522,45 @@ fn pocket_floor_tapping_refuses_uncleared_threads_shank_r_plane_and_inter_pocket
     );
     assert!(plan.is_ok(), "unexpected error: {:?}", plan.err());
 }
+
+#[test]
+fn retry_after_cancelling_a_tap_reach_check_keeps_the_downstroke() {
+    let tool = tap_tool();
+    let mut stock = drilled(2.);
+    let mut plan = TappingPlan::prepare_with_stock(
+        operation(), &tool, &stock, [0., 0., 12.], 1, &|| false,
+    ).unwrap();
+    let mut id = 0;
+    loop {
+        let m = plan.next_motion_with_stock(&stock, &|| false).unwrap().unwrap();
+        id += 1;
+        assert_eq!(m.id, id);
+        commit(&mut stock, &tool, &m);
+        if m.curve.end() == [10., 12., 10.5] { break; }
+    }
+    let calls = std::cell::Cell::new(0);
+    let error = plan.next_motion_with_stock(&stock, &|| {
+        calls.set(calls.get() + 1);
+        calls.get() > 1
+    }).unwrap_err();
+    assert!(error.contains("reach check cancelled"), "{error}");
+    let m = plan.next_motion_with_stock(&stock, &|| false).unwrap().unwrap();
+    assert_eq!(m.id, id + 1);
+    assert_eq!(m.kind, MoveKind::Tap);
+    assert_eq!(m.curve.start(), [10., 12., 10.5]);
+    assert_eq!(m.curve.end(), [10., 12., 5.]);
+}
+
+#[test]
+fn cleared_stock_cannot_reverse_or_collapse_the_tapping_stroke() {
+    let stock = pocket_and_drilled_stock(40., 10., &[(6., 8., 32., 16.)], &[[10., 12.], [28., 12.]], 1.5);
+    for feed in [11., 12.] {
+        let mut op = operation();
+        op.depth_z_mm = 12.;
+        op.feed_z_mm = Some(feed);
+        op.retract_z_mm = None;
+        op.clearance_z_mm = 42.;
+        let err = TappingPlan::prepare_with_stock(op, &tap_tool(), &stock, [0., 0., 42.], 1, &|| false).err().unwrap();
+        assert!(err.contains("feed_z_mm") && err.contains("depth_z_mm"), "{err}");
+    }
+}
