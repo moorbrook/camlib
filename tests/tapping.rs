@@ -564,3 +564,21 @@ fn cleared_stock_cannot_reverse_or_collapse_the_tapping_stroke() {
         assert!(err.contains("feed_z_mm") && err.contains("depth_z_mm"), "{err}");
     }
 }
+
+#[test]
+fn an_unrelated_stock_at_the_same_generation_must_prove_tapping_clearance() {
+    let clear = pocket_and_drilled_stock(40., 12., &[(6., 8., 32., 16.)], &[[10., 12.], [28., 12.]], 1.5);
+    let mut op = operation();
+    op.clearance_z_mm = 42.;
+    op.feed_z_mm = Some(13.);
+    op.retract_z_mm = Some(14.);
+    let mut plan = TappingPlan::prepare_with_stock(op, &tap_tool(), &clear, [0., 0., 42.], 1, &|| false).unwrap();
+    let mut changed = clear.snapshot();
+    changed.cells.fill(camlib::stock::HeightBounds { lower_mm: 40., upper_mm: 40. });
+    let blocked = Stock::from_snapshot(changed).unwrap();
+    let err = plan.next_motion_with_stock(&blocked, &|| false).unwrap_err();
+    assert!(err.contains("thread length"), "{err}");
+    let equivalent = Stock::from_snapshot(clear.snapshot()).unwrap();
+    let first = plan.next_motion_with_stock(&equivalent, &|| false).unwrap().unwrap();
+    assert_eq!(first.id, 1);
+}

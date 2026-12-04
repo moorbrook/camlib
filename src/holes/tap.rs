@@ -114,6 +114,7 @@ pub struct TappingPlan {
     hole: usize,
     report: TappingReport,
     move_depth: Option<crate::reach::MoveDepth>,
+    admitted_stock: Option<(u64, ToolAssembly)>,
 }
 
 fn part_label(part: &crate::verification::Part) -> String {
@@ -376,6 +377,7 @@ impl TappingPlan {
             hole: 0,
             report,
             move_depth,
+            admitted_stock: stock.map(|s| (s.identity(), assembly.clone())),
         })
     }
     pub fn report(&self) -> &TappingReport {
@@ -408,8 +410,30 @@ impl TappingPlan {
         stock: &Stock,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Motion>, String> {
+        self.core.check(stock, cancel)?;
+        if let Some((identity, assembly)) = &mut self.admitted_stock {
+            // Heights and thread reach remain valid as this stock loses material.
+            // A restored stock may have different walls at the same generation.
+            if stock.identity() != *identity
+                && !stock
+                    .last_sweep_receipt()
+                    .is_some_and(|r| r.base_identity == *identity)
+            {
+                let mut op = self.op.clone();
+                op.centers_mm.clone_from(&self.core.centers);
+                Self::prepare_with_stock(
+                    op,
+                    assembly,
+                    stock,
+                    self.core.initial,
+                    self.core.next_id,
+                    cancel,
+                )?;
+            }
+            *identity = stock.identity();
+            stock.request_sweep_receipts();
+        }
         loop {
-            self.core.check(stock, cancel)?;
             if self.phase == Phase::Done {
                 self.core.drained = true;
                 return Ok(None);
