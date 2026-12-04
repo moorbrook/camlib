@@ -214,6 +214,7 @@ impl OperationPlan {
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
+        let op = hole_limits(op, tool)?;
         probe_only_probes(&op, tool)?;
         match op {
             Operation::Parallel(p) => Ok(Self::Parallel(Box::new(
@@ -236,6 +237,9 @@ impl OperationPlan {
             Operation::Roughing(p) => Ok(Self::Roughing(Box::new(
                 RoughingPlan::prepare_with_stock(p, tool, stock, initial, first_id, cancel)?,
             ))),
+            Operation::Tapping(p) => Ok(Self::Tapping(Box::new(TappingPlan::prepare_with_stock(
+                p, tool, stock, initial, first_id, cancel,
+            )?))),
             // A mark is planned against the stock: its parts must not be cut yet.
             Operation::ThermalMark(p) => Ok(Self::ThermalMark(Box::new(
                 crate::thermal_mark::ThermalMarkPlan::prepare_with_stock(
